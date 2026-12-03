@@ -4,7 +4,145 @@ All notable changes to the Alpla Angola - Portal Gerencial project will be docum
 
 ## Current Version
 
-v2.249.8
+v2.251.0
+
+## [v2.251.0] - 2026-11-13 — HR Directory "Mapeamento em lote": team-level mapping of Innux employees with server-side preview, stale-selection and company-consistency checks
+
+MINOR, backend + frontend, **no migration** (builds on the Phase 1 schema `20261105163725_AddHREmployeeSuggestionLookupScope`, already in
+TEST), **no configuration change**. DEV-verified on 2026-11-09 (`docs/HR_DIRECTORY_BULK_MAPPING.md` §6); for TEST validation. Not for PROD
+in this step. The DEV-only Primavera/Innux unlock and other local changes are **not** part of this release.
+
+- **Screen** `/hr/directory/bulk-mapping` (HR → Directório & Mapeamento → "Mapeamento em lote", `HRAdminRoute`): KPIs on the current
+  filter; filters by search, suggested Primavera company (APA / APS / Ambas / Sem sugestão), Innux department (exact), assigned plant
+  (incl. "Sem planta"), missing field and state; grid with per-row single edit; selection persisting across pages and filters
+  ("Selecionar página" / "Selecionar todos os N filtrados"); panel "Rever sugestões de planta" (confirm only ACTIONABLE suggestions;
+  explicit plant choice when the suggested company has several plants); panel "Atribuir equipa" (plant / department master / responsible,
+  department picker filtered by company, mixed-company conflict box with "Manter só APA/APS", per-field "Substituir" = overwrite, default
+  fill-empty-only); preview modal (current → proposed per field, "mantido", CHANGE / UNCHANGED / BLOCKED with reasons, conflicts with
+  "Remover da seleção e recalcular"; "Confirmar e gravar" only when nothing is blocked and something changes).
+- **API** (`IsAdminOrHR`, same data scope as the directory): `GET /api/hr/leave/employees` gains the filters `suggestedCompany`,
+  `innuxDepartmentExact`, `plantId=0`, `missingField=any` (contract otherwise unchanged); new `GET …/employees/ids` (light rows of every
+  employee matching the filters), `GET …/employees/innux-departments`, `POST …/employees/bulk-mapping/preview` (nothing written) and
+  `POST …/employees/bulk-mapping/apply` (one transaction, all-or-nothing; 409 `STALE_SELECTION` when the current values differ from the
+  previewed `expected[]`; 400 `BULK_MAPPING_BLOCKED` with the employees and reasons; 400 `PLANT_NOT_FOUND` / `DEPARTMENT_MASTER_NOT_FOUND` /
+  `MANAGER_NOT_FOUND` / `NO_CHANGES`). `HRLeaveController` became `partial` with the new endpoints in `HRLeaveController.BulkMapping.cs`;
+  the directory query was extracted into `BuildDirectoryQueryAsync` without changing the list contract.
+- **Rules** (`HRBulkMappingPolicy`, pure): fill-by-default / explicit overwrite per field; company consistency of the FINAL (plant,
+  department master) pair with the reasons `COMPANY_MISMATCH_EXISTING_PLANT`, `COMPANY_MISMATCH_EXISTING_DEPARTMENT`,
+  `COMPANY_MISMATCH_REQUESTED` (a legacy mismatch the plan does not touch stays allowed, as in the single save); suggestion confirmation
+  only for an ACTIONABLE suggestion with exactly one candidate plant (NEEDS_CHOICE / MANUAL / UNVERIFIED blocked with the reason; rows with
+  a plant unchanged). Any blocked row blocks the whole batch. Excel import and automatic department / manager inference remain a later phase.
+- **Tests.** New `HRBulkMappingPolicyTests` (fill-by-default, overwrite flags, unchanged / preserved, untouched fields, the three mismatch
+  reasons, legacy mismatch allowed, suggestion confirmation and its refusals, known modes). Endpoint behaviour verified in DEV (preview /
+  apply, 409 stale, 400 blocked with nothing written, 403 for non-HR roles). Known pre-existing failures, unchanged: backend
+  `PoDocumentSupersessionMigrationRehearsalTests…`; frontend source-level assertions in `requestWorkflowSnapshot.test.ts`,
+  `workspaceQuotationActions.test.ts`, `v2458ClassificationFlow.test.ts`.
+- Guided Tour impact: no HR tour exists (the directory itself has none); a tour for the new screen is deferred to the owner's decision,
+  as for the v2.249.9 Operations editors.
+
+## [v2.250.0] - 2026-11-13 — Supplier account credit on P.O. groups, Stage 1 ("Créditos em conta corrente"): accounts and ledger on the supplier ficha, credit reservation in the P.O. wizards, Finance application and reversal, explorer totals per currency, read-only migration preflight
+
+MINOR, backend + frontend, **one additive migration** `20261109150614_AddSupplierCreditAccounts` (3 new tables `SupplierCreditAccounts`,
+`SupplierCreditReservations`, `SupplierCreditEntries`; 4 nullable / defaulted columns on `RequestPoGroups` and `RequestPayments`; no data
+migration) — **not yet applied in `Portal-Gerencial-Test`**: run `Preflight TEST Migrations` (new, read-only) and then `Apply TEST Migrations`
+before `Deploy to TEST`. New configuration key `SupplierCredit:NewReservationsEnabled`, **committed default `false`** (TEST activation is a
+server-side change of the preserved `appsettings.Test.json`; PROD stays `false`). Not for PROD in this step. DEV validation (two rounds,
+accepted by the owner on 2026-11-13) and the TEST plan: `docs/SUPPLIER_CREDIT_PO_COVERAGE.md` (§10), `docs/SUPPLIER_CREDIT_TEST_DEPLOYMENT_PLAN.md`.
+
+- **Supplier ficha — "Conta corrente de crédito".** One account per supplier × buying company × currency (Viana 1 and Viana 2 share the
+  AlplaPLASTICO account; AlplaSOPRO has its own); `CCS-nnnnnn` numbers from `SystemCounters`; append-only ledger (`CREDIT_IN`,
+  `ADJUSTMENT_IN` / `ADJUSTMENT_OUT` with mandatory reference and justification, `APPLICATION`, `REVERSAL`); balance, reserved and
+  available are always derived (`SupplierCreditPolicy`). Purchasing (`Contracts`) manages; Finance, Local Manager and the request-scoped
+  Buyer read only (`SupplierCapabilityEvaluator`). Endpoints `GET/POST api/v1/lookups/suppliers/{id}/credit-accounts[/{accountId}/entries|/movements]`.
+- **P.O. wizards (registration and correction).** "Utilizar crédito em conta corrente nesta P.O" for QUOTATION requests with Pós-Pago or
+  100 % Antecipado terms: partial or full coverage, near-full normalisation, a hold on the account (never a ledger movement), owed rows
+  `SUPPLIER_CREDIT` + the exact bank part; correction decisions Manter / Alterar / Remover; responsible-Buyer rule enforced server-side
+  (`PoGroupBuyerAuthorization`, 403 `NOT_RESPONSIBLE_BUYER`); insufficient balance → 409 `INSUFFICIENT_SUPPLIER_CREDIT` with nothing
+  written; `GET …/po-groups/{groupId}/credit-eligibility`; `POST …/credit-reservation/release` for a parked group. The 100 % Antecipado
+  notice states the total advance, the credit coverage and the real bank advance.
+- **Finance.** Queue chip "Crédito reservado / integral / aplicado" with tooltip Valor da P.O · Crédito · Pago por banco · Saldo pendente
+  (banco); `POST api/v1/finance/{id}/apply-credit` settles a fully covered group (Pós-Pago → PAYMENT_COMPLETED, 100 % Antecipado →
+  WAITING_SUPPLIER_DELIVERY) exactly once (idempotency key + filtered unique index); `schedule` / `pay` / `b2p/*` refuse a fully covered
+  group with 409 `CREDIT_APPLICATION_REQUIRED`; a partial coverage is settled by paying **exactly** the bank part (400
+  `PAYMENT_AMOUNT_MISMATCH` otherwise) and the credit is applied atomically; `POST api/v1/finance/{id}/reverse-credit` (D7) reverses a
+  FULL_COVERAGE application by a **different** active, plant-scoped Finance user before any receiving / invoice / reconciliation
+  evidence and reopens the bank obligation; partial-coverage reversal is 409 `CREDIT_REVERSAL_PARTIAL_UNSUPPORTED` (Stage 2). Group
+  cancellation releases a hold (no ledger entry). Legacy scalar settlement endpoints refuse credit-touched requests (409). Modals show
+  the obligation's own currency. Finanças → Histórico, the request history and the Print View label the five `SUPPLIER_CREDIT_*` events in
+  Portuguese (codes preserved). Workflow events `SupplierCreditReserved / Applied / Reversed / Released` notify Finance and AP recipients
+  through the existing e-mail policy (TEST redirection applies).
+- **Request explorer.** Rows show the approved currency (a candidate-based approval in RND no longer printed as AOA); multi-currency
+  approvals print one line per currency; **"Total Filtrado" is one total per currency over the whole filtered scope** (all pages),
+  computed in the database by `RequestFilteredTotals` (selected quotation joined, never a subquery inside `SUM` — the SQL Server error 130
+  found in DEV is covered by an executed LocalDB regression); cancelled / rejected requests contribute nothing; a failed load shows
+  "Falha ao carregar os pedidos" with "Tentar novamente". The settled 100 % Antecipado lot shows Pagamento completed and only
+  Recebimento / Execução current. The home "vs mês anterior" trend keeps its previous amount rule (unchanged).
+- **Operations — read-only migration preflight.** `scripts/db/preflight-migrations.ps1` and the workflow `Preflight TEST Migrations
+  (read-only)`: assert the exact database identity, that `__EFMigrationsHistory` is an exact prefix of the repository list, and that the
+  pending set equals the owner-typed list; SELECT only, nothing written. To be dispatched before `Apply TEST Migrations`.
+- **Tests.** Backend: `SupplierCreditPolicyTests`, `SupplierCreditSettlementServiceTests`, `SupplierCreditWorkflowEndpointTests`,
+  `SupplierCreditStage1ClosureEndpointTests`, `FinanceSupplierCreditEligibilityAndProjectionTests`, `RequestsExplorerFilteredTotalsTests`,
+  `RequestLotTimelineBuilderTests` (+4) and the LocalDB-executed `SupplierCreditRelationalTests` (lock path, concurrent reservations,
+  concurrent registrations of one group, concurrent applications + idempotency index, account isolation) and
+  `RequestsExplorerFilteredTotalsRelationalTests`. Frontend: `advanceObligationNotice.test.ts`, `workflowEventLabels.test.ts`,
+  `requestsFilteredTotals.test.ts`, `financePaymentsView.test.mjs` (+6). Known pre-existing failures, unchanged by this release:
+  backend `PoDocumentSupersessionMigrationRehearsalTests.Applying_the_migration_to_a_pre_migration_database…` (stale newest-migration
+  expectation); frontend source-level assertions in `requestWorkflowSnapshot.test.ts`, `workspaceQuotationActions.test.ts`,
+  `v2458ClassificationFlow.test.ts`.
+- **Rollback.** Schema additive; the application is rolled back by restoring the preserved file backup of the previous deploy after the
+  synthetic credit movements are released / reversed / cancelled; a settled partial coverage can only be removed by restoring the
+  pre-smoke database backup (plan §6). `Down` is never run.
+- Guided Tour impact: existing tour reviewed, no changes needed (no tour covers the supplier ficha credit section or the Finance queue).
+
+## [v2.249.9] - 2026-11-06 — Viana 3 Production Monitor (public TV screens, layout editor, machine-card design editor) and HR Directory mapping Phase 1 (mapping state, fail-closed plant suggestion, company consistency)
+
+PATCH (number set by the owner for this TEST release; functionally two new features), backend + frontend, **three additive
+migrations** — `20261104134729_AddOperationsBoardLayout`, `20261104151526_AddOperationsCardDesign`,
+`20261105163725_AddHREmployeeSuggestionLookupScope` — **already applied and verified in `Portal-Gerencial-Test` on 2026-11-06**
+(Apply TEST Migrations, before this deploy); TEST needs only Deploy to TEST. Not for PROD in this step. Reviewed commits
+`1cf9e41` (Operations) and `342b9f4` (HR); references `docs/OPERATIONS_VIANA3_PRODUCTION_MONITOR.md` and
+`docs/HR_DIRECTORY_MAPPING_PHASE1.md`.
+
+- **Operations — Viana 3 Production Monitor.** Full-screen TV page for the Viana 3 blow-moulding hall
+  (`/operations/viana3-monitor?fullscreen=true` and one dedicated URL per TV, `/operations/viana3-monitor/screen/{screenKey}`),
+  public and outside the shell like the Live Board: one panel per machine with the current production order, the Warehouse 3
+  stock of the preform it needs, planned / reported / scanned comparison, AlplaLABEL Waste and the two previous orders. The
+  Portal backend is the only client of AlplaPROD (`AlplaProdConnectionFactory`, plant **VIANA3**, SELECT only, reference query
+  `AlplaPROD_aovia3_tv_preform_monitor_v5.sql`; no financial values and no usernames in the payload; `503` with a stale-snapshot
+  fallback when the integration or the plant is disabled). **Shared layout editor** (`…/layout`, nav "Operações → Monitor Viana 3 —
+  Layout TV"): multiple independent TV screens (create / rename / delete), machine order, sizes and hidden flags saved per screen,
+  reset to default. **Machine-card design editor** (`…/card-design`, nav "… — Design dos cartões"): a template and per-machine
+  designs shared by every screen (drag / resize / rotate / colour / visibility / display properties / images), read-only verified
+  data-source panel, readability warnings, raster-only image assets with hash reuse, a 50-image quota, two-phase deletion with
+  reconciliation and a per-board application lock. Editors, screen management and asset APIs are
+  `[Authorize(Roles = "System Administrator,OPERATIONS")]` (`AdminRoute allowedRoles=[OPERATIONS]`); the TV reads only
+  `[AllowAnonymous]` endpoints (monitor, default layout, screen layout, card-design bundle, asset bytes). The **diagnostics view**
+  (`…/diagnostics`, historical / system-balance checks) is restricted with the same editor policy: API `401` without a token,
+  `403` without the role; verified in DEV. New tables `OperationsBoardLayouts`, `OperationsCardDesigns`, `OperationsDesignAssets`;
+  new configuration section `Integrations:AlplaProd:Viana3Monitor` (repository values = the reference query's ids; environment
+  overrides belong in the server-preserved `appsettings.Test.json`); asset files are stored under the API's data directory (the
+  application-pool identity must be able to write there — verified by the first upload in TEST).
+- **HR → Directory and Mapping, Phase 1.** `mappingState` (COMPLETE / PARTIAL / UNMAPPED = plant + department master +
+  responsible person) replaces the stored `IsMapped` in the UI (the flag keeps its legacy meaning and writers); KPI cards are
+  computed on the base scope and the status chips (complete / partial / unmapped / missing field / suggestion state) filter the list
+  only. The Primavera plant suggestion **fails closed**: if any configured company does not answer, nothing is persisted ("Consulta
+  incompleta … Nenhuma sugestão foi gravada."); successful runs stamp `SuggestedPlantLookupScope` / `SuggestedPlantLookupComplete`,
+  and `suggestionState` (ACTIONABLE / NEEDS_CHOICE / MANUAL / UNVERIFIED / NONE) drives both the "Sugestão aplicável" KPI and the
+  "Aceitar" button — legacy rows show "não verificada" until the next complete "Sincronizar". Company map confirmed in PROD
+  (`ALPLAPLASTICO` ⇔ `APA` ⇔ `AlplaPLASTICOS`; `ALPLASOPRO` ⇔ `APS` ⇔ `AlplaSOPRO`) as the single source of truth in
+  `HRDirectoryMappingPolicy`. The department picker is filtered by the company of the plant chosen by HR (suggested plants listed
+  first, full list available); the server refuses a plant and a department master from different companies with
+  `400 COMPANY_MISMATCH` on the single save and on the bulk save (the final pair of every affected employee is validated and the
+  whole batch is rejected before any write; manager-only edits remain allowed). New `GET employees/mapping-context` (plants with
+  company codes, company map, current scope, manager candidates with Option C eligibility — highlight only, every active user
+  remains selectable, the current responsible person is preserved even if inactive); `GET departments/master` accepts `search` and
+  `companyCode`. Two nullable columns on `HREmployees`; no change to the Innux employee sync. 30 policy tests.
+- **Guided Tour impact: deferred by owner decision (2026-11-06).** The two new authenticated Operations pages (layout editor,
+  card-design editor) ship without page tours; creating them (data-tour anchors + `page-*` tours + registry) is a pending follow-up
+  for the Operations owner. The public TV page and the restricted diagnostics view do not take tours. HR Directory is an existing
+  page without a tour (pre-existing gap, unchanged).
+- **Excluded from this release** (local only, not committed): the Development-only Primavera/Innux unlock, the HR data-reset
+  scripts and runbooks, and the TEST-account helper files.
 
 ## [v2.249.8] - 2026-11-03 — The typed P.O. number is reviewed against the document on every input; Print View line values distinguish the requester's estimate from the approved value; the quotation validity date is copied, never derived
 

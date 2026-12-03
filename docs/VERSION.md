@@ -2,7 +2,46 @@
 
 ## Current Version
 
-v2.249.8
+v2.251.0
+
+## [v2.251.0] - 2026-11-13
+
+### HR Directory "Mapeamento em lote" (bulk mapping workspace)
+
+MINOR, backend + frontend, **no migration, no configuration change**; for TEST validation, not for PROD in this step. New screen
+`/hr/directory/bulk-mapping` for team-level mapping of Innux employees (plant, department master, responsible) with a server-side
+preview before every write, selection across pages and filters, confirmation of ACTIONABLE plant suggestions only, explicit plant choice
+for multi-plant companies, fill-by-default with per-field overwrite, company-consistency of the final pair, 409 `STALE_SELECTION` and
+400 `BULK_MAPPING_BLOCKED` with nothing written. New endpoints `GET employees/ids`, `GET employees/innux-departments`,
+`POST employees/bulk-mapping/preview|apply`; extra filters on `GET employees`. New `HRBulkMappingPolicyTests`. See CHANGELOG and
+`docs/HR_DIRECTORY_BULK_MAPPING.md`.
+
+## [v2.250.0] - 2026-11-13
+
+### Supplier account credit on P.O. groups — Stage 1 ("Créditos em conta corrente") and read-only migration preflight
+
+MINOR, backend + frontend, **one additive migration** `20261109150614_AddSupplierCreditAccounts` (not yet applied in
+`Portal-Gerencial-Test`: `Preflight TEST Migrations` → `Apply TEST Migrations` → `Deploy to TEST`). New key
+`SupplierCredit:NewReservationsEnabled`, committed default **false**; TEST activation is a server-side change of the preserved
+`appsettings.Test.json`; not for PROD in this step. Supplier credit accounts and ledger on the ficha (supplier × company × currency),
+credit reservation in the P.O. wizards (Pós-Pago / 100 % Antecipado, partial or full), Finance application / strict bank part / reversal of
+a full coverage by a different Finance user, cancellation release, explorer "Total Filtrado" per currency over the whole filtered scope,
+Portuguese credit-event labels, `scripts/db/preflight-migrations.ps1` + workflow `Preflight TEST Migrations (read-only)`. See CHANGELOG,
+`docs/SUPPLIER_CREDIT_PO_COVERAGE.md` and `docs/SUPPLIER_CREDIT_TEST_DEPLOYMENT_PLAN.md`.
+
+## [v2.249.9] - 2026-11-06
+
+### Viana 3 Production Monitor (public TV screens, layout editor, machine-card design editor) and HR Directory mapping Phase 1
+
+PATCH (number set by the owner for this TEST release), backend + frontend, **three additive migrations**
+(`20261104134729_AddOperationsBoardLayout`, `20261104151526_AddOperationsCardDesign`,
+`20261105163725_AddHREmployeeSuggestionLookupScope`) **already applied and verified in `Portal-Gerencial-Test` on 2026-11-06**;
+TEST needs only Deploy to TEST; not for PROD in this step. Operations: public Viana 3 TV page with per-screen URLs, shared layout
+editor, machine-card design editor with image assets, diagnostics restricted to OPERATIONS / System Administrator; read-only
+AlplaPROD projection through the Portal backend only. HR: computed `mappingState`, fail-closed Primavera plant suggestion with
+`suggestionState`, department picker filtered by the selected plant's company, `400 COMPANY_MISMATCH` on single and bulk saves,
+responsible-person picker with Option C eligibility highlighted. See CHANGELOG, `docs/OPERATIONS_VIANA3_PRODUCTION_MONITOR.md` and
+`docs/HR_DIRECTORY_MAPPING_PHASE1.md`.
 
 ## [v2.249.8] - 2026-11-03
 

@@ -78,6 +78,12 @@ builder.Services.AddScoped<IOperationsTimelineService, OperationsTimelineService
 builder.Services.AddScoped<IOperationsTransferListService, OperationsTransferListService>();
 builder.Services.AddScoped<IOperationsTransferDetailService, OperationsTransferDetailService>();
 builder.Services.AddScoped<IOperationsLiveBoardService, OperationsLiveBoardService>();
+// Viana 3 Production Monitor (TV) — read-only AlplaPROD_aovia3 projection, IMemoryCache snapshot.
+builder.Services.AddScoped<IViana3ProductionMonitorService, Viana3ProductionMonitorService>();
+builder.Services.AddScoped<IViana3MonitorLayoutService, AlplaPortal.Infrastructure.Services.Operations.Viana3MonitorLayoutService>();
+builder.Services.AddSingleton<AlplaPortal.Infrastructure.Services.Operations.Viana3CardCatalogVerifier>();
+builder.Services.AddScoped<IViana3CardDesignService, AlplaPortal.Infrastructure.Services.Operations.Viana3CardDesignService>();
+builder.Services.AddScoped<IViana3DesignAssetService, AlplaPortal.Infrastructure.Services.Operations.Viana3DesignAssetService>();
 
 builder.Services.AddScoped<IIntegrationHealthService, IntegrationHealthService>();
 builder.Services.AddScoped<IIntegrationSettingsService, IntegrationSettingsService>();
@@ -146,6 +152,14 @@ builder.Services.AddScoped<IInternalCompanyGuard, InternalCompanyGuard>();
 builder.Services.AddScoped<ISupplierCreationService, SupplierCreationService>();
 // Phase 3D — centralized Supplier Sheet authorization (capability + request-scoped Buyer access).
 builder.Services.AddScoped<ISupplierCapabilityEvaluator, SupplierCapabilityEvaluator>();
+
+// Supplier account credit ("Créditos em conta corrente") applied to P.O. groups — docs/SUPPLIER_CREDIT_PO_COVERAGE.md.
+// The flag governs ONLY new/changed reservations (committed default false); settlement, caps, release and reversal of
+// credit-touched groups stay active regardless of it.
+builder.Services.Configure<AlplaPortal.Domain.Configuration.SupplierCreditOptions>(
+    builder.Configuration.GetSection(AlplaPortal.Domain.Configuration.SupplierCreditOptions.SectionName));
+builder.Services.AddScoped<AlplaPortal.Application.Interfaces.Suppliers.ISupplierCreditLedgerService, AlplaPortal.Infrastructure.Services.Suppliers.SupplierCreditLedgerService>();
+builder.Services.AddScoped<AlplaPortal.Application.Interfaces.Suppliers.ISupplierCreditSettlementService, AlplaPortal.Infrastructure.Services.Finance.SupplierCreditSettlementService>();
 
 // Post-Payment Completion Workflow — Release 1 foundation.
 // The options bind to a section that ships with Enabled=false in every environment; when the
