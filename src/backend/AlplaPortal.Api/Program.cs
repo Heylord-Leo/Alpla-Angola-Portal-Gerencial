@@ -199,6 +199,10 @@ builder.Services.AddScoped<ContractOcrBackgroundProcessor>();
 // Application Environment — visual differentiation between TEST and PROD (DEC-140)
 builder.Services.Configure<AppEnvironmentOptions>(builder.Configuration.GetSection("AppEnvironment"));
 
+// Persistent physical document storage — deterministic, fail-closed Singleton resolver
+// (replaces PathResolutionHelper for all persistent document areas; PathResolutionHelper remains untouched for static templates/branding).
+builder.Services.AddSingleton<AlplaPortal.Application.Interfaces.Storage.IPersistentStoragePathResolver, AlplaPortal.Infrastructure.Services.Storage.PersistentStoragePathResolver>();
+
 // Build/version identity — single runtime source of truth, loaded once from build-manifest.json
 // (version-mismatch protection). Singleton because the manifest is immutable for the process lifetime.
 builder.Services.Configure<ClientVersionEnforcementOptions>(builder.Configuration.GetSection("ClientVersionEnforcement"));
@@ -335,6 +339,45 @@ builder.Services.AddDbContext<ApplicationDbContext>(options =>
     options.UseSqlServer(connectionString, b => b.MigrationsAssembly("AlplaPortal.Infrastructure")));
 
 var app = builder.Build();
+
+// Persistent physical document storage — startup validation & structured diagnostics (fail-closed)
+{
+    var storageLog = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("PersistentStorage");
+    var storageResolver = app.Services.GetRequiredService<AlplaPortal.Application.Interfaces.Storage.IPersistentStoragePathResolver>();
+    var storageHealth = storageResolver.ValidateAllAreas(ensureDirectoriesAndProbeWrite: true);
+
+    foreach (var warning in storageHealth.Warnings)
+    {
+        storageLog.LogWarning("{Warning}", warning);
+    }
+
+    foreach (var kv in storageHealth.Areas)
+    {
+        var d = kv.Value;
+        storageLog.LogInformation(
+            "Persistent storage area {Area}: Path={ResolvedPath} Source={Source} ConfigKey={ConfigKey} IndependentRoot={IsIndependentRoot} Marker={MarkerEnv} Exists={Exists} Writable={Writable}",
+            d.Area, d.ResolvedPath, d.ResolutionSource, d.ConfigKey, d.IsIndependentRoot, d.MarkerEnvironment ?? "(none)", d.Exists, d.IsWritable);
+    }
+
+    if (!storageHealth.IsValid)
+    {
+        foreach (var err in storageHealth.Errors)
+        {
+            storageLog.LogCritical("PERSISTENT STORAGE STARTUP FAILURE: {Error}", err);
+        }
+
+        throw new AlplaPortal.Application.Interfaces.Storage.PersistentStorageConfigurationException(
+            $"Startup aborted due to invalid persistent storage configuration in environment '{storageHealth.EnvironmentName}': " +
+            string.Join(" | ", storageHealth.Errors));
+    }
+
+    storageLog.LogInformation(
+        "Persistent storage startup validation PASSED — Environment={Environment} ({EnvCode}) MarkerPresent={MarkerPresent} MarkerEnv={MarkerEnv}",
+        storageHealth.EnvironmentName,
+        storageHealth.NormalizedEnvironmentCode,
+        storageHealth.MarkerFilePresent,
+        storageHealth.MarkerEnvironment ?? "(none)");
+}
 
 // Correlation ID middleware — must run first so all downstream services can access the ID.
 app.UseMiddleware<CorrelationIdMiddleware>();

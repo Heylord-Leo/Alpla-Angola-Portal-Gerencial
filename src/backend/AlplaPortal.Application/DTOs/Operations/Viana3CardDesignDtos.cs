@@ -187,6 +187,10 @@ public class Viana3DesignCleanupResultDto
     [JsonPropertyName("tombstoned")] public int Tombstoned { get; set; }
     [JsonPropertyName("orphanFilesRemoved")] public int OrphanFilesRemoved { get; set; }
     [JsonPropertyName("missingFiles")] public int MissingFiles { get; set; }
+    [JsonPropertyName("auditOnly")] public bool AuditOnly { get; set; }
+    [JsonPropertyName("deletionsDisabled")] public bool DeletionsDisabled { get; set; }
+    [JsonPropertyName("pendingPurgeCandidates")] public int PendingPurgeCandidates { get; set; }
+    [JsonPropertyName("orphanFilesDetected")] public int OrphanFilesDetected { get; set; }
     [JsonPropertyName("errors")] public List<string> Errors { get; set; } = new();
 }
 

@@ -2,7 +2,24 @@
 
 ## Current Version
 
-v2.251.0
+v2.251.1
+
+## [v2.251.1] - 2026-12-16
+
+### Hotfix — Deterministic persistent document storage resolution (`IPersistentStoragePathResolver`) and operational migration/sync tooling
+
+PATCH, backend + operational scripts (no frontend feature changes, **no database migration**, no SQL data changes). Resolves the
+2026-12-10 PROD storage path incident caused by `PathResolutionHelper` switching from Legacy to Current upon directory creation,
+fixes the Supplier document upload/download storage key mismatch (`SuppliersStoragePath` vs `AttachmentsStoragePath`), and eliminates
+Current Working Directory (CWD) dependency in `ContractsController` and `ContractOcrBackgroundProcessor`. Introduces singleton
+`IPersistentStoragePathResolver` / `PersistentStoragePathResolver` (fail-closed startup validation, `.storage-environment.json`
+environment identity guard, anti-traversal / anti-reparse-point / cross-area isolation, preserving all legacy SQL path formats),
+keeps `PathResolutionHelper` unchanged for read-only static assets (`TemplatesPath`, `BrandingPath`), and enforces fail-safe
+`AppConfig:OperationsCardDesignDisableDeletions = true` in `Viana3DesignAssetService`. Adds PS 5.1/7-compatible
+`scripts/deploy/migrate-persistent-storage.ps1` (`AuditOnly`, `DryRun` with SHA-256 manifest, `Migrate` with drift detection and
+non-overwriting atomic copy, `VerifyDestination`) and hardens `scripts/db/sync-prod-data-test.ps1` (staging + atomic swap,
+environment marker preservation, standalone subarea guard). Tested via 45 `PersistentStoragePathResolverTests` and PS 5.1/7
+synthetic script tests. See CHANGELOG.
 
 ## [v2.251.0] - 2026-11-13
 

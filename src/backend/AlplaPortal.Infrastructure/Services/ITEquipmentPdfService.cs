@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
+using AlplaPortal.Application.Interfaces.Storage;
 using AlplaPortal.Domain.Constants;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging;
@@ -53,26 +54,26 @@ public class ITEquipmentPdfService
     private const double PageMargin = 40;
     private const double TableLabelWidth = 160;
 
-    public ITEquipmentPdfService(ILogger<ITEquipmentPdfService> logger, IWebHostEnvironment env, IConfiguration config)
+    public ITEquipmentPdfService(
+        ILogger<ITEquipmentPdfService> logger,
+        IWebHostEnvironment env,
+        IConfiguration config,
+        IPersistentStoragePathResolver storageResolver)
     {
         _logger = logger;
         _env = env;
 
+        // Read-only application assets (templates & branding) keep PathResolutionHelper unchanged
         var templatesRes = AlplaPortal.Infrastructure.Helpers.PathResolutionHelper.ResolvePath(
             env, config, "ITEquipment:TemplatesPath", Path.Combine("data", "templates", "it-equipment"));
         
         var brandingRes = AlplaPortal.Infrastructure.Helpers.PathResolutionHelper.ResolvePath(
             env, config, "ITEquipment:BrandingPath", Path.Combine("data", "templates", "branding"));
-        
-        var storageRes = AlplaPortal.Infrastructure.Helpers.PathResolutionHelper.ResolvePath(
-            env, config, "ITEquipment:StoragePath", Path.Combine("data", "attachments", "it-equipment"));
 
         _templateDir = templatesRes.ResolvedPath;
         _brandingDir = brandingRes.ResolvedPath;
-        _storageDir = storageRes.ResolvedPath;
-
-        if (!Directory.Exists(_storageDir))
-            Directory.CreateDirectory(_storageDir);
+        // Persistent document storage uses deterministic IPersistentStoragePathResolver
+        _storageDir = storageResolver.GetRootPath(PersistentStorageArea.ITEquipment);
     }
 
     // ═══════════════════════════════════════════════════════════════

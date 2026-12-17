@@ -4,7 +4,41 @@ All notable changes to the Alpla Angola - Portal Gerencial project will be docum
 
 ## Current Version
 
-v2.251.0
+v2.251.1
+
+## [v2.251.1] - 2026-12-16 — Hotfix: Deterministic persistent document storage resolution, supplier/contract consistency, and migration/sync hardening
+
+PATCH, backend + operational scripts, **no database migration**, **no SQL schema or reference updates**, no frontend feature changes
+(only `APP_VERSION` bump in `src/frontend/src/config.ts`). Built directly on PROD base commit `9578d84` (`v2.251.0`) to isolate the
+storage fix from in-progress `Portal-Gerencial-rev1` features (Pedidos 2.0, Primavera integration).
+
+- **Deterministic storage resolver (`IPersistentStoragePathResolver` / `PersistentStoragePathResolver`, Singleton):** eliminates
+  directory-existence heuristics and silent Legacy fallbacks for persistent documents across all 5 storage areas (`Attachments`,
+  `Suppliers`, `ITEquipment`, `Contracts`, `OperationsCardDesign`). Requires explicit fully-qualified paths and
+  `.storage-environment.json` identity markers in non-Development environments (fail-closed at startup and runtime), blocks path
+  traversal, drive-relative/UNC paths, symlinks/junctions/reparse points, and cross-area access, while preserving 100% compatibility
+  with existing SQL `StorageReference` / `StoragePath` formats. Static read-only assets (`TemplatesPath`, `BrandingPath`) remain on
+  `PathResolutionHelper` unchanged.
+- **Module fixes:**
+  - `AttachmentsController`: deterministic `PersistentStorageArea.Attachments` resolution with overwrite protection (`FileMode.CreateNew`).
+  - `LookupsController`: resolves supplier document upload/download divergence (both now use `PersistentStorageArea.Suppliers`).
+  - `ContractsController` & `ContractOcrBackgroundProcessor`: eliminates CWD dependency; both resolve via `PersistentStorageArea.Contracts`,
+    preserving legacy `data/attachments/contracts/...` references.
+  - `ITEquipmentController`, `ITEquipmentDocumentsController`, `ITDeliveryTermsController`, `ITEquipmentAgreementService`,
+    `ITEquipmentPdfService`: deterministic `PersistentStorageArea.ITEquipment` resolution.
+  - `Viana3DesignAssetService`: confines reconciliation strictly to `PersistentStorageArea.OperationsCardDesign`, adds audit-only mode,
+    and defaults `AppConfig:OperationsCardDesignDisableDeletions = true` (fail-safe).
+- **Operational tooling (Windows PowerShell 5.1 & PowerShell 7+ compatible):**
+  - `scripts/deploy/migrate-persistent-storage.ps1`: `AuditOnly` (strictly read-only), `DryRun` (emits auditable manifest JSON +
+    SHA-256), `Migrate` (requires approved manifest + SHA-256, aborts on SQL/physical drift, atomic `.tmp` copy with pre/post SHA-256
+    validation, non-overwriting idempotent handling of multiple SQL records pointing to the same physical file, zero SQL writes), and
+    `VerifyDestination` (post-migration/pre-cutover gate).
+  - `scripts/db/sync-prod-data-test.ps1`: blocks unsupported mixed-architecture states and standalone subareas outside the root,
+    replaces live `robocopy /MIR` with validated backup + staging copy + `.storage-environment.json` (`TEST`) validation + atomic
+    directory swap.
+- **Tests:** 45/45 `PersistentStoragePathResolverTests` passing (including supplier 213 regression, Viana 3 incident reproduction,
+  fail-closed post-startup, reparse points, and cross-area isolation); synthetic operational script suite
+  (`tests/scripts/Test-PersistentStorageScripts.ps1`) passing under both Windows PowerShell 5.1 and PowerShell 7+.
 
 ## [v2.251.0] - 2026-11-13 — HR Directory "Mapeamento em lote": team-level mapping of Innux employees with server-side preview, stale-selection and company-consistency checks
 

@@ -2,6 +2,7 @@ namespace AlplaPortal.Api.Controllers;
 
 using AlplaPortal.Application.DTOs.Contracts;
 using AlplaPortal.Application.Interfaces.Contracts;
+using AlplaPortal.Application.Interfaces.Storage;
 using AlplaPortal.Domain.Constants;
 using AlplaPortal.Domain.Entities;
 using AlplaPortal.Domain.Services;
@@ -19,16 +20,19 @@ public class ContractsController : BaseController
     private readonly ILogger<ContractsController> _logger;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly AlplaPortal.Application.Interfaces.IApprovalRoutingService _approvalRouting;
+    private readonly IPersistentStoragePathResolver _storageResolver;
 
     public ContractsController(
         ApplicationDbContext context,
         ILogger<ContractsController> logger,
         IServiceScopeFactory scopeFactory,
-        AlplaPortal.Application.Interfaces.IApprovalRoutingService approvalRouting) : base(context)
+        AlplaPortal.Application.Interfaces.IApprovalRoutingService approvalRouting,
+        IPersistentStoragePathResolver storageResolver) : base(context)
     {
         _logger       = logger;
         _scopeFactory = scopeFactory;
         _approvalRouting = approvalRouting;
+        _storageResolver = storageResolver;
     }
 
     // ─── Helpers ───
@@ -1533,13 +1537,16 @@ public class ContractsController : BaseController
         if (file == null || file.Length == 0)
             return BadRequest("Ficheiro inválido.");
 
-        var storageDir = Path.Combine("data", "attachments", "contracts", contractId.ToString());
-        Directory.CreateDirectory(storageDir);
+        // Physical directory resolved deterministically via IPersistentStoragePathResolver (zero CWD dependency).
+        // SQL StoragePath preserves the existing legacy format ("data\attachments\contracts\{contractId}\{uniqueName}") in Stage 1.
+        var physicalDir = _storageResolver.ResolveSubdirectoryPath(PersistentStorageArea.Contracts, contractId.ToString());
+        Directory.CreateDirectory(physicalDir);
 
         var uniqueName = $"{Guid.NewGuid()}{Path.GetExtension(file.FileName)}";
-        var storagePath = Path.Combine(storageDir, uniqueName);
+        var sqlStoragePath = Path.Combine("data", "attachments", "contracts", contractId.ToString(), uniqueName);
+        var physicalFilePath = _storageResolver.ResolveFilePath(PersistentStorageArea.Contracts, sqlStoragePath);
 
-        using (var stream = new FileStream(storagePath, FileMode.Create))
+        using (var stream = new FileStream(physicalFilePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             await file.CopyToAsync(stream);
         }
@@ -1548,7 +1555,7 @@ public class ContractsController : BaseController
         string? fileHash = null;
         try
         {
-            using var hashStream = new FileStream(storagePath, FileMode.Open, FileAccess.Read);
+            using var hashStream = new FileStream(physicalFilePath, FileMode.Open, FileAccess.Read);
             using var sha256 = System.Security.Cryptography.SHA256.Create();
             var hashBytes = await sha256.ComputeHashAsync(hashStream);
             fileHash = Convert.ToHexString(hashBytes);
@@ -1565,7 +1572,7 @@ public class ContractsController : BaseController
             ContractId = contractId,
             DocumentType = documentType ?? ContractConstants.DocumentTypes.Original,
             FileName = file.FileName,
-            StoragePath = storagePath,
+            StoragePath = sqlStoragePath,
             ContentType = file.ContentType,
             FileSizeBytes = file.Length,
             FileHash = fileHash,
@@ -1614,10 +1621,20 @@ public class ContractsController : BaseController
 
         if (doc == null) return NotFound("Documento não encontrado.");
 
-        if (!System.IO.File.Exists(doc.StoragePath))
+        string physicalFilePath;
+        try
+        {
+            physicalFilePath = _storageResolver.ResolveFilePath(PersistentStorageArea.Contracts, doc.StoragePath);
+        }
+        catch (PersistentStorageSecurityException)
+        {
+            return BadRequest("Referência de armazenamento inválida.");
+        }
+
+        if (!System.IO.File.Exists(physicalFilePath))
             return NotFound("Ficheiro não encontrado no servidor.");
 
-        var stream = new FileStream(doc.StoragePath, FileMode.Open, FileAccess.Read);
+        var stream = new FileStream(physicalFilePath, FileMode.Open, FileAccess.Read);
         return File(stream, doc.ContentType ?? "application/octet-stream", doc.FileName);
     }
 

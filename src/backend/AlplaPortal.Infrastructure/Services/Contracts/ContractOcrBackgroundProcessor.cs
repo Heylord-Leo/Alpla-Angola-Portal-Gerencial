@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AlplaPortal.Application.Interfaces.Contracts;
 using AlplaPortal.Application.Interfaces.Extraction;
+using AlplaPortal.Application.Interfaces.Storage;
 using AlplaPortal.Domain.Constants;
 using AlplaPortal.Domain.Entities;
 using AlplaPortal.Infrastructure.Data;
@@ -22,6 +23,7 @@ public class ContractOcrBackgroundProcessor
     private readonly ApplicationDbContext _db;
     private readonly IDocumentExtractionService _extraction;
     private readonly IContractOcrNormalisationService _normalisation;
+    private readonly IPersistentStoragePathResolver _storageResolver;
     private readonly ILogger<ContractOcrBackgroundProcessor> _logger;
 
     // Raw JSON stored verbatim for debugging; capped to 64 KB
@@ -31,11 +33,13 @@ public class ContractOcrBackgroundProcessor
         ApplicationDbContext db,
         IDocumentExtractionService extraction,
         IContractOcrNormalisationService normalisation,
+        IPersistentStoragePathResolver storageResolver,
         ILogger<ContractOcrBackgroundProcessor> logger)
     {
         _db          = db;
         _extraction  = extraction;
         _normalisation = normalisation;
+        _storageResolver = storageResolver;
         _logger      = logger;
     }
 
@@ -88,10 +92,10 @@ public class ContractOcrBackgroundProcessor
         // ── 3. Stream the document and call extraction provider ───────────
         try
         {
-            var filePath = document.StoragePath;
+            var filePath = _storageResolver.ResolveFilePath(PersistentStorageArea.Contracts, document.StoragePath);
             if (!File.Exists(filePath))
             {
-                await FailRecordAsync(record, $"Document file not found at path: {filePath}", ct);
+                await FailRecordAsync(record, $"Document file not found at resolved path: {filePath}", ct);
                 return;
             }
 

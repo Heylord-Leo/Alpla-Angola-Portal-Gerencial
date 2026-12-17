@@ -12,7 +12,9 @@ param(
     [string]$ProdAppPath,
 
     [Parameter(Mandatory = $true)]
-    [string]$TestAppPath
+    [string]$TestAppPath,
+
+    [string]$TestBackupRoot = "D:\Backups\AlplaPortal\Test"
 )
 
 $ErrorActionPreference = "Stop"
@@ -213,62 +215,118 @@ if ($ProdAppPath -notmatch '\\Prod$') { throw "VALIDACAO FALHOU: ProdAppPath dev
 if ($TestAppPath -notmatch '\\Test$') { throw "VALIDACAO FALHOU: TestAppPath deve terminar com '\Test'." }
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 4. Resolução Dinâmica do Caminho de Armazenamento de Anexos
+# 4. Resolução Determinística e Fail-Closed do Armazenamento de Anexos
+#    (Suporte explícito aos 3 estados de transição PROD/TEST — SEM fallback Legacy)
 # ─────────────────────────────────────────────────────────────────────────────
-function Resolve-AttachmentPath {
-    param(
-        [string]$ApiPath,
-        [string]$ConfigFileName,
-        [string]$ConfigKey,
-        [string]$DefaultRelativePath
-    )
+$MarkerFileName = ".storage-environment.json"
 
-    $configVal = $null
+function Test-IsFullyQualifiedLocalPath {
+    param([string]$PathValue)
+    if ([string]::IsNullOrWhiteSpace($PathValue)) { return $false }
+    if ($PathValue.StartsWith("\\") -or $PathValue.StartsWith("//")) { return $false }
+    return ($PathValue -match '^[A-Za-z]:[\\/]')
+}
 
-    # 1. Ler arquivo de configuracao específico do ambiente
-    if (-not [string]::IsNullOrWhiteSpace($ConfigFileName)) {
-        $specificConfig = Join-Path $ApiPath $ConfigFileName
-        if (Test-Path $specificConfig) {
-            $json = Get-Content $specificConfig -Raw | ConvertFrom-Json
-            if ($ConfigKey -eq "AppConfig:AttachmentsStoragePath") {
-                $configVal = $json.AppConfig.AttachmentsStoragePath
-            }
-        }
+function Test-IsSymlinkOrJunction {
+    param([string]$TargetPath)
+    if (-not (Test-Path -LiteralPath $TargetPath)) { return $false }
+    $item = Get-Item -LiteralPath $TargetPath -Force
+    if ($null -ne $item.PSObject.Properties['LinkTarget'] -and $null -ne $item.LinkTarget -and [string]$item.LinkTarget -ne '') { return $true }
+    if ($null -ne $item.PSObject.Properties['LinkType']) {
+        $lt = [string]$item.LinkType
+        if ($lt -eq 'SymbolicLink' -or $lt -eq 'Junction') { return $true }
     }
+    return $false
+}
 
-    # 2. Se vazio, ler arquivo base appsettings.json
-    if ([string]::IsNullOrWhiteSpace($configVal)) {
-        $baseConfig = Join-Path $ApiPath "appsettings.json"
-        if (Test-Path $baseConfig) {
-            $json = Get-Content $baseConfig -Raw | ConvertFrom-Json
-            if ($ConfigKey -eq "AppConfig:AttachmentsStoragePath") {
-                $configVal = $json.AppConfig.AttachmentsStoragePath
-            }
-        }
+function Read-StorageEnvironmentMarker {
+    param([string]$RootPath)
+    $markerPath = Join-Path $RootPath $MarkerFileName
+    if (-not (Test-Path -LiteralPath $markerPath)) {
+        return [PSCustomObject]@{ Present = $false; Environment = $null; Error = $null }
     }
-
-    # 3. Fallback para default
-    if ([string]::IsNullOrWhiteSpace($configVal)) {
-        $configVal = $DefaultRelativePath
+    if (Test-IsSymlinkOrJunction $markerPath) {
+        return [PSCustomObject]@{ Present = $true; Environment = $null; Error = "Marker '$markerPath' cannot be a symlink." }
     }
-
-    # Resolver caminho absoluto ou relativo
-    if ([System.IO.Path]::IsPathRooted($configVal)) {
-        return [System.IO.Path]::GetFullPath($configVal)
-    } else {
-        # Fallback 1: IIS ContentRootPath
-        $iisAttempt = [System.IO.Path]::GetFullPath((Join-Path $ApiPath $configVal))
-        if (Test-Path $iisAttempt) { return $iisAttempt }
-
-        # Fallback 2: Legacy climbing (../../..)
-        $legacyAttempt = [System.IO.Path]::GetFullPath((Join-Path $ApiPath (Join-Path "..\..\.." $configVal)))
-        if (Test-Path $legacyAttempt) { return $legacyAttempt }
-
-        return $legacyAttempt
+    try {
+        $json = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
+        $raw = ([string]$json.environment).Trim().ToUpperInvariant()
+        $norm = switch ($raw) { 'PRODUCTION' { 'PROD' } 'PROD' { 'PROD' } 'TEST' { 'TEST' } 'STAGING' { 'STAGING' } 'DEVELOPMENT' { 'DEV' } 'DEV' { 'DEV' } default { $raw } }
+        return [PSCustomObject]@{ Present = $true; Environment = $norm; Error = $null }
+    } catch {
+        return [PSCustomObject]@{ Present = $true; Environment = $null; Error = "Failed to parse marker '$markerPath': $($_.Exception.Message)" }
     }
 }
 
-# Determinar os nomes dos arquivos específicos de configuracao para mapear anexos
+function Resolve-AttachmentPathStrict {
+    param(
+        [string]$ApiPath,
+        [string]$ConfigFileName,
+        [string]$ExpectedEnv
+    )
+
+    $configVal = $null
+    $standaloneSubareas = @()
+    $configsToRead = @()
+    if (-not [string]::IsNullOrWhiteSpace($ConfigFileName)) { $configsToRead += (Join-Path $ApiPath $ConfigFileName) }
+    $configsToRead += (Join-Path $ApiPath "appsettings.json")
+
+    $subareaVals = @{
+        Suppliers = $null; ITEquipment = $null; Contracts = $null; OperationsCardDesign = $null
+    }
+
+    foreach ($cfgPath in $configsToRead) {
+        if (-not (Test-Path -LiteralPath $cfgPath)) { continue }
+        $json = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+        if ($null -ne $json.AppConfig) {
+            if ([string]::IsNullOrWhiteSpace($configVal) -and $null -ne $json.AppConfig.PSObject.Properties['AttachmentsStoragePath']) {
+                $configVal = [string]$json.AppConfig.AttachmentsStoragePath
+            }
+            if ([string]::IsNullOrWhiteSpace($subareaVals.Suppliers) -and $null -ne $json.AppConfig.PSObject.Properties['SuppliersStoragePath']) {
+                $subareaVals.Suppliers = [string]$json.AppConfig.SuppliersStoragePath
+            }
+            if ([string]::IsNullOrWhiteSpace($subareaVals.Contracts) -and $null -ne $json.AppConfig.PSObject.Properties['ContractsStoragePath']) {
+                $subareaVals.Contracts = [string]$json.AppConfig.ContractsStoragePath
+            }
+            if ([string]::IsNullOrWhiteSpace($subareaVals.OperationsCardDesign) -and $null -ne $json.AppConfig.PSObject.Properties['OperationsCardDesignStoragePath']) {
+                $subareaVals.OperationsCardDesign = [string]$json.AppConfig.OperationsCardDesignStoragePath
+            }
+        }
+        if ($null -ne $json.ITEquipment -and [string]::IsNullOrWhiteSpace($subareaVals.ITEquipment) -and $null -ne $json.ITEquipment.PSObject.Properties['StoragePath']) {
+            $subareaVals.ITEquipment = [string]$json.ITEquipment.StoragePath
+        }
+    }
+
+    $isAbsolute = Test-IsFullyQualifiedLocalPath $configVal
+    $resolved = if ($isAbsolute) { [System.IO.Path]::GetFullPath($configVal).TrimEnd('\', '/') } else { $null }
+
+    # Detect any subarea configured as an independent absolute path outside Attachments root
+    if ($resolved) {
+        $rootPrefix = $resolved + '\'
+        foreach ($k in $subareaVals.Keys) {
+            $sv = $subareaVals[$k]
+            if (Test-IsFullyQualifiedLocalPath $sv) {
+                $svFull = [System.IO.Path]::GetFullPath($sv).TrimEnd('\', '/')
+                if (-not $svFull.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $standaloneSubareas += "$k=$svFull"
+                }
+            }
+        }
+    }
+
+    $marker = if ($resolved -and (Test-Path -LiteralPath $resolved)) { Read-StorageEnvironmentMarker $resolved } else { [PSCustomObject]@{ Present = $false; Environment = $null; Error = $null } }
+    $isMigrated = $isAbsolute -and $marker.Present -and ($marker.Environment -eq $ExpectedEnv) -and ($null -eq $marker.Error)
+
+    return [PSCustomObject]@{
+        RawValue           = $configVal
+        IsAbsolute         = $isAbsolute
+        Resolved           = $resolved
+        Marker             = $marker
+        IsMigrated         = $isMigrated
+        StandaloneSubareas = $standaloneSubareas
+    }
+}
+
 $prodConfigFileName = "appsettings.Production.json"
 if (-not (Test-Path (Join-Path $prodApiPath $prodConfigFileName))) { $prodConfigFileName = "appsettings.Prod.json" }
 if (-not (Test-Path (Join-Path $prodApiPath $prodConfigFileName))) { $prodConfigFileName = "appsettings.json" }
@@ -277,37 +335,71 @@ $testConfigFileName = "appsettings.Test.json"
 if (-not (Test-Path (Join-Path $testApiPath $testConfigFileName))) { $testConfigFileName = "appsettings.Development.json" }
 if (-not (Test-Path (Join-Path $testApiPath $testConfigFileName))) { $testConfigFileName = "appsettings.json" }
 
-$prodAttachments = Resolve-AttachmentPath -ApiPath $prodApiPath -ConfigFileName $prodConfigFileName -ConfigKey "AppConfig:AttachmentsStoragePath" -DefaultRelativePath "data/attachments"
-$testAttachments = Resolve-AttachmentPath -ApiPath $testApiPath -ConfigFileName $testConfigFileName -ConfigKey "AppConfig:AttachmentsStoragePath" -DefaultRelativePath "data/attachments"
+$prodState = Resolve-AttachmentPathStrict -ApiPath $prodApiPath -ConfigFileName $prodConfigFileName -ExpectedEnv "PROD"
+$testState = Resolve-AttachmentPathStrict -ApiPath $testApiPath -ConfigFileName $testConfigFileName -ExpectedEnv "TEST"
 
-Write-Host "Caminho de anexos resolvido para PROD: $prodAttachments" -ForegroundColor Green
-Write-Host "Caminho de anexos resolvido para TEST: $testAttachments" -ForegroundColor Green
+# Avaliação explícita dos 3 estados operacionais (fail-closed — ZERO fallback silencioso)
+if (-not $prodState.IsMigrated -and -not $testState.IsMigrated) {
+    throw "SYNC_BLOCKED_STATE_1 (PROD antigo + TEST antigo): Nenhum ambiente possui caminho absoluto explícito com marcador '$MarkerFileName' válido (PROD='$($prodState.RawValue)', TEST='$($testState.RawValue)'). Fallback Legacy foi removido por segurança. Conclua a migração física de TEST e PROD antes de executar o Sync PROD -> TEST."
+}
+if (-not $prodState.IsMigrated -and $testState.IsMigrated) {
+    throw "SYNC_BLOCKED_STATE_2 (PROD antigo + TEST migrado): Estado intermediário bloqueado por segurança. TEST já utiliza armazenamento isolado ('$($testState.Resolved)'), mas PROD ainda não foi migrado para caminho absoluto com marcador PROD (PROD='$($prodState.RawValue)'). Pré-condição para reativar o Sync: concluir a migração física de PROD para D:\AlplaPortalData\Prod\attachments com .storage-environment.json='PROD'."
+}
+if ($prodState.IsMigrated -and -not $testState.IsMigrated) {
+    throw "SYNC_BLOCKED_INVALID_STATE (PROD migrado + TEST não migrado): TEST não possui caminho absoluto explícito com marcador TEST válido (TEST='$($testState.RawValue)'). Configure e provisione TEST antes do Sync."
+}
 
-# Validações fortes dos caminhos de anexos
+# Estado 3 confirmado: PROD migrado + TEST migrado
+$prodAttachments = $prodState.Resolved
+$testAttachments = $testState.Resolved
+
+Write-Host "Estado operacional 3 confirmado (PROD migrado + TEST migrado)." -ForegroundColor Green
+Write-Host "Caminho de anexos resolvido para PROD (somente leitura): $prodAttachments" -ForegroundColor Green
+Write-Host "Caminho de anexos resolvido para TEST (destino):         $testAttachments" -ForegroundColor Green
+
+# Bloquear se qualquer subárea estiver configurada fora da raiz principal (evita sync parcial silencioso)
+if ($prodState.StandaloneSubareas.Count -gt 0 -or $testState.StandaloneSubareas.Count -gt 0) {
+    throw "SYNC_BLOCKED_STANDALONE_SUBAREA: Subarea(s) fora da raiz principal detectada(s) (PROD=[$($prodState.StandaloneSubareas -join '; ')], TEST=[$($testState.StandaloneSubareas -join '; ')]). O Sync automatizado exige todas as subareas sob a raiz AttachmentsStoragePath."
+}
+
+# Bloqueios de isolamento, symlinks/junctions (raiz e subáreas) e diretórios proibidos
+foreach ($checkRoot in @($prodAttachments, $testAttachments)) {
+    if (Test-IsSymlinkOrJunction $checkRoot) {
+        throw "VALIDACAO FALHOU: Diretorio de anexos nao pode ser symlink/junction: $checkRoot"
+    }
+    foreach ($sub in @('suppliers', 'it-equipment', 'contracts', 'operations', 'operations\card-design')) {
+        $subPath = Join-Path $checkRoot $sub
+        if ((Test-Path -LiteralPath $subPath) -and (Test-IsSymlinkOrJunction $subPath)) {
+            throw "VALIDACAO FALHOU: Subarea nao pode ser symlink/junction: $subPath"
+        }
+    }
+}
 if ($prodAttachments -notmatch 'attachments$') {
     throw "VALIDACAO FALHOU: O caminho resolvido de anexos da PROD deve terminar com 'attachments'. Caminho: $prodAttachments"
 }
 if ($testAttachments -notmatch 'attachments$') {
     throw "VALIDACAO FALHOU: O caminho resolvido de anexos do TEST deve terminar com 'attachments'. Caminho: $testAttachments"
 }
+if ([string]::Equals($prodAttachments, $testAttachments, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "VALIDACAO FALHOU: PROD e TEST nao podem compartilhar o mesmo diretorio fisico ($prodAttachments). Sync bloqueado."
+}
+if (("/" + $testAttachments.Replace('\', '/').Trim('/') + "/") -match '/prod/') {
+    throw "VALIDACAO FALHOU: Destino de TEST nao pode apontar para um caminho contendo '/Prod/': $testAttachments"
+}
+if (("/" + $prodAttachments.Replace('\', '/').Trim('/') + "/") -match '/test/') {
+    throw "VALIDACAO FALHOU: Origem de PROD nao pode apontar para um caminho contendo '/Test/': $prodAttachments"
+}
+if ($testState.Marker.Environment -ne 'TEST' -or $prodState.Marker.Environment -ne 'PROD') {
+    throw "VALIDACAO FALHOU: Marcadores de ambiente divergentes (PROD='$($prodState.Marker.Environment)', TEST='$($testState.Marker.Environment)')."
+}
 
-# Lista de caminhos proibidos para o destino de anexos
 $forbiddenPaths = @(
-    "C:\", "C:\Apps", "C:\Apps\AlplaPortal", "C:\Apps\AlplaPortal\Test",
+    "C:\", "D:\", "C:\Apps", "C:\Apps\AlplaPortal", "C:\Apps\AlplaPortal\Test",
     "C:\Windows", "C:\Program Files", "C:\Apps\AlplaPortal\Prod"
 )
 foreach ($path in $forbiddenPaths) {
     if ($testAttachments -eq $path -or $testAttachments -eq (Join-Path $path "data")) {
         throw "VALIDACAO FALHOU: O caminho de destino dos anexos nao pode ser um diretorio do sistema ou raiz: $path."
-    }
-}
-
-if ($prodAttachments -eq $testAttachments) {
-    # Compartilhamento de pasta confirmado!
-    Write-Host "[WARN] PROD e TEST compartilham a mesma pasta de anexos fisica: $prodAttachments. Nenhuma copia de arquivos sera feita." -ForegroundColor Yellow
-} else {
-    if (-not (Test-Path $prodAttachments)) {
-        Write-Host "[WARN] Diretorio de anexos da PROD nao existe ou esta vazio. Pulando copia de anexos." -ForegroundColor Yellow
     }
 }
 
@@ -556,32 +648,80 @@ try {
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 9. Sincronização de Anexos Físicos (Quando as pastas forem distintas)
+# 9. Sincronização de Anexos Físicos via Staging + Validação + Swap Atômico
+#    - NÃO executa robocopy /MIR diretamente sobre o diretório ativo de TEST.
+#    - Valida backup completo de TEST (backup-complete.marker) antes de qualquer troca.
+#    - NUNCA copia .storage-environment.json de PROD para TEST.
+#    - Em caso de falha durante staging/validação, TEST permanece intacto e o App Pool
+#      NÃO é reiniciado em estado inconsistente.
 # ─────────────────────────────────────────────────────────────────────────────
-if ($prodAttachments -ne $testAttachments -and (Test-Path $prodAttachments)) {
-    $backupDirAttachments = "C:\Apps\AlplaPortal\Test\backups\attachments"
+if ($prodAttachments -ne $testAttachments -and (Test-Path -LiteralPath $prodAttachments)) {
+    $backupDirAttachments = Join-Path $TestBackupRoot "attachments"
     
-    # Backup dos anexos atuais do TEST se existirem
-    if (Test-Path $testAttachments) {
+    # 9.1 Backup independente dos anexos atuais do TEST em drive de dados (D:\Backups\AlplaPortal\Test\attachments)
+    if (Test-Path -LiteralPath $testAttachments) {
         $attBackupFolder = Join-Path $backupDirAttachments "attachments_${timestamp}"
         New-Item -ItemType Directory -Path $attBackupFolder -Force | Out-Null
         
-        Write-Host "Criando backup dos anexos do TEST em: $attBackupFolder..." -ForegroundColor Yellow
+        Write-Host "Criando backup independente dos anexos do TEST em: $attBackupFolder..." -ForegroundColor Yellow
         $backupParams = @($testAttachments, $attBackupFolder, "/E", "/NFL", "/NDL", "/NJH", "/NJS")
         & robocopy.exe @backupParams
         if ($LASTEXITCODE -ge 8) {
-            throw "Robocopy falhou com exit code $LASTEXITCODE ao gerar backup de anexos do TEST."
+            throw "Robocopy falhou com exit code $LASTEXITCODE ao gerar backup de anexos do TEST. Sync abortado."
+        }
+        Set-Content -LiteralPath (Join-Path $attBackupFolder "backup-complete.marker") -Value ("completed {0:o}" -f [DateTime]::UtcNow) -Encoding UTF8
+        if (-not (Test-Path -LiteralPath (Join-Path $attBackupFolder "backup-complete.marker"))) {
+            throw "VALIDACAO DE BACKUP FALHOU: backup-complete.marker nao confirmado em $attBackupFolder."
         }
     }
-    
-    Write-Host "Espelhando anexos de PROD para o TEST (/MIR)..." -ForegroundColor Yellow
-    $mirrorParams = @($prodAttachments, $testAttachments, "/MIR", "/COPY:DAT", "/R:2", "/W:2", "/NFL", "/NDL", "/NJH", "/NJS")
-    & robocopy.exe @mirrorParams
-    
+
+    # 9.2 Preparar staging isolado (PROD -> staging, sem /MIR sobre o diretório ativo de TEST)
+    $testParent = Split-Path -Parent $testAttachments
+    $testLeaf = Split-Path -Leaf $testAttachments
+    $stagingDir = Join-Path $testParent "${testLeaf}_staging_${timestamp}"
+    $previousDir = Join-Path $testParent "${testLeaf}_previous_${timestamp}"
+
+    New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+    Write-Host "Copiando anexos de PROD para staging isolado ($stagingDir) excluindo '$MarkerFileName'..." -ForegroundColor Yellow
+    $stageParams = @($prodAttachments, $stagingDir, "/E", "/XF", $MarkerFileName, "/COPY:DAT", "/R:2", "/W:2", "/NFL", "/NDL", "/NJH", "/NJS")
+    & robocopy.exe @stageParams
     if ($LASTEXITCODE -ge 8) {
-        throw "Robocopy falhou com exit code $LASTEXITCODE ao espelhar os anexos de PROD para TEST."
+        throw "STAGING_COPY_FAILED: Robocopy falhou com exit code $LASTEXITCODE. Diretorio ativo de TEST permanece intacto; App Pool mantido parado para revisao."
     }
-    Write-Host "OK - Anexos espelhados com sucesso." -ForegroundColor Green
+
+    # 9.3 Gravar e validar marcador exclusivo de TEST dentro do staging
+    $stagingMarkerPath = Join-Path $stagingDir $MarkerFileName
+    $testMarkerJson = (@{ environment = "TEST"; syncedFromProdAtUtc = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress)
+    [System.IO.File]::WriteAllText($stagingMarkerPath, $testMarkerJson, (New-Object System.Text.UTF8Encoding($false)))
+
+    $stagingMarkerCheck = Read-StorageEnvironmentMarker $stagingDir
+    if (-not $stagingMarkerCheck.Present -or $stagingMarkerCheck.Environment -ne 'TEST') {
+        throw "STAGING_VALIDATION_FAILED: Marcador TEST invalido no staging ($stagingDir)."
+    }
+
+    # 9.4 Cutover atômico por renomeação (TEST ativo -> previous; staging -> TEST ativo)
+    Write-Host "Realizando cutover atomico de staging para $testAttachments..." -ForegroundColor Yellow
+    $swappedOld = $false
+    try {
+        if (Test-Path -LiteralPath $testAttachments) {
+            [System.IO.Directory]::Move($testAttachments, $previousDir)
+            $swappedOld = $true
+        }
+        [System.IO.Directory]::Move($stagingDir, $testAttachments)
+    } catch {
+        # Reverter renomeação caso o segundo Move falhe
+        if ($swappedOld -and (Test-Path -LiteralPath $previousDir) -and -not (Test-Path -LiteralPath $testAttachments)) {
+            [System.IO.Directory]::Move($previousDir, $testAttachments)
+        }
+        throw "SWAP_FAILED: Falha no cutover atomico de anexos de TEST: $($_.Exception.Message). Estado anterior preservado."
+    }
+
+    # 9.5 Pós-validação obrigatória do marcador TEST no diretório ativo
+    $postTestMarker = Read-StorageEnvironmentMarker $testAttachments
+    if (-not $postTestMarker.Present -or $postTestMarker.Environment -ne 'TEST') {
+        throw "CRITICAL_MARKER_INTEGRITY_FAILURE: Apos o cutover, o marcador '$MarkerFileName' em TEST nao declara 'TEST' (encontrado: '$($postTestMarker.Environment)')."
+    }
+    Write-Host "OK - Anexos sincronizados via staging + cutover atomico e marcador TEST preservado. Anterior retido em: $previousDir" -ForegroundColor Green
 }
 
 # ─────────────────────────────────────────────────────────────────────────────

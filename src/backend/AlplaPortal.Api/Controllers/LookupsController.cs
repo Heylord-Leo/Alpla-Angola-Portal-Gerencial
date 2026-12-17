@@ -1531,20 +1531,18 @@ public class LookupsController : ControllerBase
             return BadRequest("O ficheiro excede o limite de 10MB.");
         }
 
-        // Storage path: data/attachments/suppliers/{supplierId}/
-        var env = HttpContext.RequestServices.GetRequiredService<IWebHostEnvironment>();
-        var config = HttpContext.RequestServices.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>();
-        var storageRes = AlplaPortal.Infrastructure.Helpers.PathResolutionHelper.ResolvePath(
-            env, config, "AppConfig:SuppliersStoragePath", Path.Combine("data", "attachments", "suppliers"));
-        var storagePath = Path.Combine(storageRes.ResolvedPath, id.ToString());
+        // Storage path: PersistentStorageArea.Suppliers (deterministic, same area for upload & download)
+        var storageResolver = HttpContext.RequestServices.GetRequiredService<AlplaPortal.Application.Interfaces.Storage.IPersistentStoragePathResolver>();
+        var storagePath = storageResolver.ResolveSubdirectoryPath(AlplaPortal.Application.Interfaces.Storage.PersistentStorageArea.Suppliers, id.ToString());
         if (!Directory.Exists(storagePath)) Directory.CreateDirectory(storagePath);
 
         var fileId = Guid.NewGuid();
         var storageFileName = $"{fileId}{extension}";
-        var filePath = Path.Combine(storagePath, storageFileName);
+        var relativeStoragePath = $"suppliers/{id}/{storageFileName}";
+        var filePath = storageResolver.ResolveFilePath(AlplaPortal.Application.Interfaces.Storage.PersistentStorageArea.Suppliers, relativeStoragePath);
 
         string fileHash;
-        using (var stream = new FileStream(filePath, FileMode.Create))
+        using (var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             await file.CopyToAsync(stream);
         }
@@ -1607,11 +1605,18 @@ public class LookupsController : ControllerBase
         var dlCaps = await ResolveSupplierCapabilitiesAsync(doc.SupplierId);
         if (!dlCaps.CanView) return Forbid();
 
-        var env = HttpContext.RequestServices.GetRequiredService<IWebHostEnvironment>();
-        var config = HttpContext.RequestServices.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>();
-        var storageRes = AlplaPortal.Infrastructure.Helpers.PathResolutionHelper.ResolvePath(
-            env, config, "AppConfig:AttachmentsStoragePath", Path.Combine("data", "attachments"));
-        var storagePath = Path.Combine(storageRes.ResolvedPath, doc.StoragePath);
+        var storageResolver = HttpContext.RequestServices.GetRequiredService<AlplaPortal.Application.Interfaces.Storage.IPersistentStoragePathResolver>();
+        string storagePath;
+        try
+        {
+            storagePath = storageResolver.ResolveFilePath(
+                AlplaPortal.Application.Interfaces.Storage.PersistentStorageArea.Suppliers,
+                doc.StoragePath);
+        }
+        catch (AlplaPortal.Application.Interfaces.Storage.PersistentStorageSecurityException)
+        {
+            return BadRequest("Referência de armazenamento inválida.");
+        }
         if (!System.IO.File.Exists(storagePath)) return NotFound("Arquivo físico não encontrado.");
 
         var bytes = await System.IO.File.ReadAllBytesAsync(storagePath);

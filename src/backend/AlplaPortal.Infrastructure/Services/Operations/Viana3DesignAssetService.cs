@@ -3,11 +3,11 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using AlplaPortal.Application.DTOs.Operations;
 using AlplaPortal.Application.Interfaces.Operations;
+using AlplaPortal.Application.Interfaces.Storage;
 using AlplaPortal.Domain.Entities;
 using AlplaPortal.Infrastructure.Data;
 using AlplaPortal.Infrastructure.Logging;
 using ImageMagick;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -36,26 +36,32 @@ namespace AlplaPortal.Infrastructure.Services.Operations;
 public class Viana3DesignAssetService : IViana3DesignAssetService
 {
     private const string BoardKey = OperationsBoardKeys.Viana3ProductionMonitor;
-    private const string StorageConfigKey = "AppConfig:OperationsCardDesignStoragePath";
-    private static readonly string DefaultStorageRelative = Path.Combine("data", "attachments", "operations", "card-design");
+    public const string DisableDeletionsConfigKey = "AppConfig:OperationsCardDesignDisableDeletions";
     private static readonly TimeSpan OrphanFileAge = TimeSpan.FromHours(1);
     private static readonly Regex AssetFilePattern = new(@"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private readonly ApplicationDbContext _db;
     private readonly AdminLogWriter _adminLog;
+    private readonly IPersistentStoragePathResolver _storageResolver;
     private readonly ILogger<Viana3DesignAssetService> _logger;
     private readonly string _storagePath;
+    private readonly bool _deletionsDisabled;
 
-    public Viana3DesignAssetService(ApplicationDbContext db, AdminLogWriter adminLog, IWebHostEnvironment env, IConfiguration configuration, ILogger<Viana3DesignAssetService> logger)
+    public Viana3DesignAssetService(
+        ApplicationDbContext db,
+        AdminLogWriter adminLog,
+        IPersistentStoragePathResolver storageResolver,
+        IConfiguration configuration,
+        ILogger<Viana3DesignAssetService> logger)
     {
         _db = db;
         _adminLog = adminLog;
+        _storageResolver = storageResolver;
         _logger = logger;
-        var configured = configuration[StorageConfigKey];
-        _storagePath = string.IsNullOrWhiteSpace(configured)
-            ? Path.Combine(env.ContentRootPath, DefaultStorageRelative)
-            : (Path.IsPathRooted(configured) ? configured : Path.GetFullPath(Path.Combine(env.ContentRootPath, configured)));
-        Directory.CreateDirectory(_storagePath);
+        _storagePath = _storageResolver.GetRootPath(PersistentStorageArea.OperationsCardDesign);
+        // Fail-safe default: physical deletions remain DISABLED during migration & initial validation
+        // until explicitly re-enabled (OperationsCardDesignDisableDeletions = false) by authorization.
+        _deletionsDisabled = !bool.TryParse(configuration[DisableDeletionsConfigKey], out var disabled) || disabled;
     }
 
     // ─── Reads ───
@@ -69,7 +75,7 @@ public class Viana3DesignAssetService : IViana3DesignAssetService
         foreach (var r in rows)
         {
             if (r.DeletedAtUtc is not null) { list.PendingPurge++; continue; }
-            var missing = !File.Exists(Path.Combine(_storagePath, r.StorageReference));
+            var missing = !File.Exists(_storageResolver.ResolveFilePath(PersistentStorageArea.OperationsCardDesign, r.StorageReference));
             if (missing) list.MissingFiles++;
             list.Assets.Add(ToDto(r, refs.TryGetValue(r.Id, out var by) ? by : new List<int>(), missing));
         }
@@ -82,7 +88,7 @@ public class Viana3DesignAssetService : IViana3DesignAssetService
         var row = await _db.OperationsDesignAssets.AsNoTracking()
             .FirstOrDefaultAsync(a => a.Id == id && a.BoardKey == BoardKey && a.DeletedAtUtc == null, ct);
         if (row is null) return null;
-        var path = Path.Combine(_storagePath, row.StorageReference);
+        var path = _storageResolver.ResolveFilePath(PersistentStorageArea.OperationsCardDesign, row.StorageReference);
         if (!File.Exists(path)) return null;
         return (await File.ReadAllBytesAsync(path, ct), row.ContentType);
     }
@@ -142,9 +148,12 @@ public class Viana3DesignAssetService : IViana3DesignAssetService
         var storageRef = $"{assetId:D}{ext}";
         var safeName = SanitizeFileName(fileName ?? "imagem" + ext, ext);
 
-        // 2. Write the file under its unique id BEFORE any transaction (the delegate must stay database-only).
-        var path = Path.Combine(_storagePath, storageRef);
-        await File.WriteAllBytesAsync(path, normalised, ct);
+        // 2. Write the file under its unique id BEFORE any transaction (overwrite-protected via FileMode.CreateNew).
+        var path = _storageResolver.ResolveFilePath(PersistentStorageArea.OperationsCardDesign, storageRef);
+        using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            await fs.WriteAsync(normalised, ct);
+        }
 
         OperationsDesignAsset? result = null;
         var reused = false;
@@ -246,32 +255,95 @@ public class Viana3DesignAssetService : IViana3DesignAssetService
         return result;
     }
 
-    public async Task<Viana3DesignCleanupResultDto> ReconcileAsync(CancellationToken ct = default)
-    {
-        var result = new Viana3DesignCleanupResultDto();
+    public Task<Viana3DesignCleanupResultDto> ReconcileAsync(CancellationToken ct = default)
+        => ReconcileAsync(auditOnly: false, ct);
 
-        // Tombstones: retry phase 2 for each.
-        var tombstones = await _db.OperationsDesignAssets.AsNoTracking().Where(a => a.BoardKey == BoardKey && a.DeletedAtUtc != null).Select(a => a.Id).ToListAsync(ct);
-        foreach (var id in tombstones)
+    public async Task<Viana3DesignCleanupResultDto> ReconcileAsync(bool auditOnly, CancellationToken ct = default)
+    {
+        var effectiveAuditOnly = auditOnly || _deletionsDisabled;
+        var result = new Viana3DesignCleanupResultDto
         {
-            ct.ThrowIfCancellationRequested();
-            var purged = await PurgeAsync(id, ct);
-            if (purged is null) result.Errors.Add($"{id}: ficheiro ainda não eliminado");
-            else if (purged.Value) result.Purged++;
+            AuditOnly = effectiveAuditOnly,
+            DeletionsDisabled = _deletionsDisabled
+        };
+
+        // Guard 1: Never execute any deletion if storage configuration or area health is invalid.
+        if (!_storageResolver.IsAreaHealthy(PersistentStorageArea.OperationsCardDesign, out var healthError))
+        {
+            _logger.LogError(
+                "Viana3 design assets: ReconcileAsync aborted because storage area '{Area}' is unhealthy: {Error}",
+                PersistentStorageArea.OperationsCardDesign, healthError);
+            result.Errors.Add($"armazenamento inválido ou indisponível: {healthError}");
+            return result;
         }
 
-        // Orphan files: in the dedicated folder, asset-id names only, no row in any state, older than one hour.
+        if (_deletionsDisabled)
+        {
+            _logger.LogWarning(
+                "Viana3 design assets: physical deletions are disabled ({ConfigKey}=true). Running reconciliation in audit-only mode.",
+                DisableDeletionsConfigKey);
+        }
+
+        // Tombstones: retry phase 2 for each (or only count in audit-only mode).
+        var tombstones = await _db.OperationsDesignAssets.AsNoTracking()
+            .Where(a => a.BoardKey == BoardKey && a.DeletedAtUtc != null)
+            .Select(a => a.Id)
+            .ToListAsync(ct);
+        result.PendingPurgeCandidates = tombstones.Count;
+
+        if (!effectiveAuditOnly)
+        {
+            foreach (var id in tombstones)
+            {
+                ct.ThrowIfCancellationRequested();
+                var purged = await PurgeAsync(id, ct);
+                if (purged is null) result.Errors.Add($"{id}: ficheiro ainda não eliminado");
+                else if (purged.Value) result.Purged++;
+            }
+        }
+
+        // Orphan files: strictly top-level inside OperationsCardDesign, asset-id names only,
+        // validated through IPersistentStoragePathResolver (blocks symlinks/junctions and cross-area access),
+        // no row in any state, older than one hour.
         try
         {
-            var known = (await _db.OperationsDesignAssets.AsNoTracking().Where(a => a.BoardKey == BoardKey).Select(a => a.StorageReference).ToListAsync(ct))
+            var known = (await _db.OperationsDesignAssets.AsNoTracking()
+                .Where(a => a.BoardKey == BoardKey)
+                .Select(a => a.StorageReference)
+                .ToListAsync(ct))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var file in Directory.EnumerateFiles(_storagePath))
+
+            foreach (var file in Directory.EnumerateFiles(_storagePath, "*", SearchOption.TopDirectoryOnly))
             {
                 var name = Path.GetFileName(file);
                 if (!AssetFilePattern.IsMatch(name) || known.Contains(name)) continue;
                 if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < OrphanFileAge) continue;
-                if (TryDeleteFile(file)) result.OrphanFilesRemoved++;
-                else result.Errors.Add($"{name}: ficheiro órfão não eliminado");
+
+                string validatedPath;
+                try
+                {
+                    validatedPath = _storageResolver.ResolveFilePath(PersistentStorageArea.OperationsCardDesign, name);
+                }
+                catch (PersistentStorageSecurityException secEx)
+                {
+                    _logger.LogWarning(secEx, "Viana3 design assets: skipping unsafe orphan candidate '{FileName}'", name);
+                    result.Errors.Add($"{name}: candidato bloqueado por segurança");
+                    continue;
+                }
+
+                result.OrphanFilesDetected++;
+                if (effectiveAuditOnly) continue;
+
+                if (TryDeleteFile(validatedPath, reason: "orphan_sweep"))
+                {
+                    result.OrphanFilesRemoved++;
+                    await _adminLog.WriteAsync("Info", nameof(Viana3DesignAssetService), "VIANA3_DESIGN_ORPHAN_FILE_DELETED",
+                        $"Authorized orphan file deletion in OperationsCardDesign: {name} ({validatedPath})");
+                }
+                else
+                {
+                    result.Errors.Add($"{name}: ficheiro órfão não eliminado");
+                }
             }
         }
         catch (Exception ex)
@@ -281,8 +353,12 @@ public class Viana3DesignAssetService : IViana3DesignAssetService
         }
 
         // Active rows whose file is missing: reported, never deleted automatically.
-        var active = await _db.OperationsDesignAssets.AsNoTracking().Where(a => a.BoardKey == BoardKey && a.DeletedAtUtc == null).Select(a => a.StorageReference).ToListAsync(ct);
-        result.MissingFiles = active.Count(r => !File.Exists(Path.Combine(_storagePath, r)));
+        var active = await _db.OperationsDesignAssets.AsNoTracking()
+            .Where(a => a.BoardKey == BoardKey && a.DeletedAtUtc == null)
+            .Select(a => a.StorageReference)
+            .ToListAsync(ct);
+        result.MissingFiles = active.Count(r =>
+            !File.Exists(_storageResolver.ResolveFilePath(PersistentStorageArea.OperationsCardDesign, r)));
         return result;
     }
 
@@ -310,15 +386,33 @@ public class Viana3DesignAssetService : IViana3DesignAssetService
     /// <summary>Phase 2: delete the file idempotently and remove the tombstone. True = purged, false = nothing to do, null = file still present (retry later).</summary>
     private async Task<bool?> PurgeAsync(Guid id, CancellationToken ct)
     {
+        if (_deletionsDisabled)
+        {
+            _logger.LogWarning("Viana3 design asset {Id}: physical purge skipped because {ConfigKey}=true", id, DisableDeletionsConfigKey);
+            return false;
+        }
+
+        if (!_storageResolver.IsAreaHealthy(PersistentStorageArea.OperationsCardDesign, out var healthError))
+        {
+            _logger.LogError("Viana3 design asset {Id}: physical purge aborted because storage area is unhealthy: {Error}", id, healthError);
+            return null;
+        }
+
         var outcome = await Viana3BoardLock.RunAsync<bool?>(_db, BoardKey, async innerCt =>
         {
             var row = await _db.OperationsDesignAssets.FirstOrDefaultAsync(a => a.Id == id && a.BoardKey == BoardKey, innerCt);
             if (row is null) return false;
             if (row.DeletedAtUtc is null) return false; // active assets are never purged
-            var path = Path.Combine(_storagePath, row.StorageReference);
+            var path = _storageResolver.ResolveFilePath(PersistentStorageArea.OperationsCardDesign, row.StorageReference);
             try
             {
-                if (File.Exists(path)) File.Delete(path);
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                    _logger.LogInformation(
+                        "Viana3 design asset {Id}: authorized physical deletion completed (reason=tombstone_purge, area={Area}, path={Path})",
+                        id, PersistentStorageArea.OperationsCardDesign, path);
+                }
             }
             catch (Exception ex)
             {
@@ -384,11 +478,17 @@ public class Viana3DesignAssetService : IViana3DesignAssetService
     private static bool IsUniqueViolation(DbUpdateException ex) =>
         ex.InnerException is Microsoft.Data.SqlClient.SqlException sql && (sql.Number == 2601 || sql.Number == 2627);
 
-    private bool TryDeleteFile(string path)
+    private bool TryDeleteFile(string path, string reason = "rollback_or_reuse")
     {
         try
         {
-            if (File.Exists(path)) File.Delete(path);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+                _logger.LogInformation(
+                    "Viana3 design assets: authorized file deletion (reason={Reason}, area={Area}, path={Path})",
+                    reason, PersistentStorageArea.OperationsCardDesign, path);
+            }
             return true;
         }
         catch (Exception ex)
