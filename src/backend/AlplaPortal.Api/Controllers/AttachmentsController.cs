@@ -7,8 +7,11 @@ using Microsoft.EntityFrameworkCore;
 using AlplaPortal.Domain.Constants;
 using System.IO;
 using System.Text.RegularExpressions;
+using AlplaPortal.Application.Interfaces.Storage;
 using AlplaPortal.Application.Models.Configuration;
+using AlplaPortal.Infrastructure.Services.Storage;
 using System.Security.Cryptography;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
 namespace AlplaPortal.Api.Controllers;
@@ -18,6 +21,7 @@ namespace AlplaPortal.Api.Controllers;
 [Route("api/v1/attachments")]
 public class AttachmentsController : BaseController
 {
+    private readonly IPersistentStoragePathResolver _storageResolver;
     private readonly string _storagePath;
     private readonly SecurityOptions _securityOptions;
 
@@ -64,18 +68,36 @@ public class AttachmentsController : BaseController
         RequestConstants.Statuses.WaitingSupplierDelivery
     };
 
-    public AttachmentsController(ApplicationDbContext context, IWebHostEnvironment env, IOptions<SecurityOptions> securityOptions, Microsoft.Extensions.Configuration.IConfiguration configuration) : base(context)
+    [ActivatorUtilitiesConstructor]
+    public AttachmentsController(
+        ApplicationDbContext context,
+        IOptions<SecurityOptions> securityOptions,
+        IPersistentStoragePathResolver storageResolver) : base(context)
     {
         _securityOptions = securityOptions.Value;
-        
-        var storageRes = AlplaPortal.Infrastructure.Helpers.PathResolutionHelper.ResolvePath(
-            env, configuration, "AppConfig:AttachmentsStoragePath", Path.Combine("data", "attachments"));
-            
-        _storagePath = storageRes.ResolvedPath;
-        
-        if (!Directory.Exists(_storagePath))
+        _storageResolver = storageResolver;
+        _storagePath = _storageResolver.GetRootPath(PersistentStorageArea.Attachments);
+    }
+
+    /// <summary>
+    /// Backward-compatible constructor for existing unit tests that instantiate AttachmentsController
+    /// directly with mocked IWebHostEnvironment and IConfiguration. DI always uses the primary constructor.
+    /// All security and fail-closed resolver rules remain enforced.
+    /// </summary>
+    public AttachmentsController(
+        ApplicationDbContext context,
+        IWebHostEnvironment env,
+        IOptions<SecurityOptions> securityOptions,
+        Microsoft.Extensions.Configuration.IConfiguration configuration)
+        : this(context, securityOptions, PersistentStoragePathResolver.CreateForLegacyUnitTests(env, configuration))
+    {
+        if (string.IsNullOrWhiteSpace(env.EnvironmentName)
+            || string.Equals(env.EnvironmentName, "Development", StringComparison.OrdinalIgnoreCase))
         {
-            Directory.CreateDirectory(_storagePath);
+            if (!Directory.Exists(_storagePath))
+            {
+                Directory.CreateDirectory(_storagePath);
+            }
         }
     }
 
@@ -485,14 +507,14 @@ public class AttachmentsController : BaseController
 
         foreach (var f in filesToProcess)
         {
-            // 1. Generate local storage path
+            // 1. Generate local storage path (deterministic, fail-closed, overwrite-protected)
             var fileId = Guid.NewGuid();
             var extension = Path.GetExtension(f.FileName).ToLowerInvariant();
             var storageFileName = $"{fileId}{extension}"; // Guaranteed unique and extension-safe
-            var filePath = Path.Combine(_storagePath, storageFileName);
+            var filePath = _storageResolver.ResolveFilePath(PersistentStorageArea.Attachments, storageFileName);
 
             var fileHash = string.Empty;
-            using (var stream = new FileStream(filePath, FileMode.Create))
+            using (var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 await f.CopyToAsync(stream);
             }
@@ -660,7 +682,15 @@ public class AttachmentsController : BaseController
             return Forbid("Sem permissão para baixar este anexo.");
         }
 
-        var filePath = Path.Combine(_storagePath, attachment.StorageReference);
+        string filePath;
+        try
+        {
+            filePath = _storageResolver.ResolveFilePath(PersistentStorageArea.Attachments, attachment.StorageReference);
+        }
+        catch (PersistentStorageSecurityException)
+        {
+            return BadRequest("Referência de armazenamento inválida.");
+        }
         
         if (!System.IO.File.Exists(filePath)) 
         {

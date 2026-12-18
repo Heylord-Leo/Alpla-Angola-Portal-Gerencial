@@ -48,6 +48,9 @@ public interface IViana3DesignAssetService
 
     /// <summary>Reconciliation sweep: purge tombstones, remove orphan files, report missing files.</summary>
     Task<Viana3DesignCleanupResultDto> ReconcileAsync(CancellationToken ct = default);
+
+    /// <summary>Reconciliation sweep with explicit audit-only (dry-run, zero deletions) mode.</summary>
+    Task<Viana3DesignCleanupResultDto> ReconcileAsync(bool auditOnly, CancellationToken ct = default);
 }
 
 /// <summary>Invalid design / asset request (400 at the API).</summary>

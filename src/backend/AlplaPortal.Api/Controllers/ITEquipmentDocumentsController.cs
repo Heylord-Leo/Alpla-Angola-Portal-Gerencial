@@ -1,3 +1,4 @@
+using AlplaPortal.Application.Interfaces.Storage;
 using AlplaPortal.Domain.Entities;
 using AlplaPortal.Domain.Constants;
 using AlplaPortal.Infrastructure.Data;
@@ -14,19 +15,13 @@ namespace AlplaPortal.Api.Controllers;
 [Route("api/it/equipment/{equipmentId}/documents")]
 public class ITEquipmentDocumentsController : BaseController
 {
+    private readonly IPersistentStoragePathResolver _storageResolver;
     private readonly string _storagePath;
 
-    public ITEquipmentDocumentsController(ApplicationDbContext context, IWebHostEnvironment env, Microsoft.Extensions.Configuration.IConfiguration config) : base(context)
+    public ITEquipmentDocumentsController(ApplicationDbContext context, IPersistentStoragePathResolver storageResolver) : base(context)
     {
-        var storageRes = AlplaPortal.Infrastructure.Helpers.PathResolutionHelper.ResolvePath(
-            env, config, "ITEquipment:StoragePath", Path.Combine("data", "attachments", "it-equipment"));
-
-        _storagePath = storageRes.ResolvedPath;
-
-        if (!Directory.Exists(_storagePath))
-        {
-            Directory.CreateDirectory(_storagePath);
-        }
+        _storageResolver = storageResolver;
+        _storagePath = _storageResolver.GetRootPath(PersistentStorageArea.ITEquipment);
     }
 
     private bool HasITAccess()
@@ -81,10 +76,10 @@ public class ITEquipmentDocumentsController : BaseController
         var userId = CurrentUserId;
         var fileId = Guid.NewGuid();
         var storageFileName = $"{fileId}{extension}";
-        var filePath = Path.Combine(_storagePath, storageFileName);
+        var filePath = _storageResolver.ResolveFilePath(PersistentStorageArea.ITEquipment, storageFileName);
 
         string fileHash;
-        using (var stream = new FileStream(filePath, FileMode.Create))
+        using (var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             await file.CopyToAsync(stream);
         }
@@ -179,7 +174,15 @@ public class ITEquipmentDocumentsController : BaseController
             .FirstOrDefaultAsync(d => d.Id == docId && d.EquipmentId == equipmentId && !d.IsDeleted);
         if (doc == null) return NotFound("Documento não encontrado.");
 
-        var filePath = Path.Combine(_storagePath, doc.StorageReference);
+        string filePath;
+        try
+        {
+            filePath = _storageResolver.ResolveFilePath(PersistentStorageArea.ITEquipment, doc.StorageReference);
+        }
+        catch (PersistentStorageSecurityException)
+        {
+            return BadRequest("Referência de armazenamento inválida.");
+        }
         if (!System.IO.File.Exists(filePath))
             return NotFound("Ficheiro físico não encontrado.");
 

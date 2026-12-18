@@ -1,6 +1,7 @@
 using AlplaPortal.Domain.Entities;
 using AlplaPortal.Domain.Constants;
 using AlplaPortal.Application.Interfaces;
+using AlplaPortal.Application.Interfaces.Storage;
 using AlplaPortal.Infrastructure.Data;
 using AlplaPortal.Infrastructure.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -17,6 +18,7 @@ public class ITDeliveryTermsController : BaseController
     private readonly IEmailService _emailService;
     private readonly ITEquipmentPdfService _pdfService;
     private readonly IConfiguration _configuration;
+    private readonly IPersistentStoragePathResolver _storageResolver;
     private readonly ILogger<ITDeliveryTermsController> _logger;
     private readonly string _storagePath;
 
@@ -29,27 +31,20 @@ public class ITDeliveryTermsController : BaseController
 
     public ITDeliveryTermsController(
         ApplicationDbContext context,
-        IWebHostEnvironment env,
         IEmailService emailService,
         ITEquipmentPdfService pdfService,
         IConfiguration configuration,
+        IPersistentStoragePathResolver storageResolver,
         ILogger<ITDeliveryTermsController> logger) : base(context)
     {
         _emailService = emailService;
         _pdfService = pdfService;
         _configuration = configuration;
+        _storageResolver = storageResolver;
         _logger = logger;
 
-        // Resolve storage path
-        var storageRes = AlplaPortal.Infrastructure.Helpers.PathResolutionHelper.ResolvePath(
-            env, configuration, "ITEquipment:StoragePath", Path.Combine("data", "attachments", "it-equipment"));
-
-        _storagePath = storageRes.ResolvedPath;
-
-        if (!Directory.Exists(_storagePath))
-        {
-            Directory.CreateDirectory(_storagePath);
-        }
+        // Resolve storage path deterministically via IPersistentStoragePathResolver
+        _storagePath = _storageResolver.GetRootPath(PersistentStorageArea.ITEquipment);
     }
 
     private bool HasITAccess() =>
@@ -790,11 +785,11 @@ public class ITDeliveryTermsController : BaseController
         if (string.IsNullOrWhiteSpace(extension) || !AllowedSignedDocumentExtensions.Contains(extension))
             return BadRequest(new { detail = "Tipo de ficheiro não permitido. Envie PDF, JPG, PNG, DOC ou DOCX." });
 
-        // Store file
+        // Store file (deterministic, overwrite-protected)
         var storageFileName = $"{Guid.NewGuid()}{extension}";
-        var filePath = Path.Combine(_storagePath, storageFileName);
+        var filePath = ResolveStoragePath(storageFileName);
 
-        using (var stream = new FileStream(filePath, FileMode.Create))
+        using (var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             await file.CopyToAsync(stream);
         }
@@ -1131,11 +1126,11 @@ public class ITDeliveryTermsController : BaseController
         if (string.IsNullOrWhiteSpace(extension) || !AllowedSignedDocumentExtensions.Contains(extension))
             return BadRequest(new { detail = "Tipo de ficheiro não permitido. Envie PDF, JPG, PNG, DOC ou DOCX." });
 
-        // Store file
+        // Store file (deterministic, overwrite-protected)
         var storageFileName = $"{Guid.NewGuid()}{extension}";
-        var filePath = Path.Combine(_storagePath, storageFileName);
+        var filePath = ResolveStoragePath(storageFileName);
 
-        using (var stream = new FileStream(filePath, FileMode.Create))
+        using (var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             await file.CopyToAsync(stream);
         }
@@ -1456,7 +1451,7 @@ public class ITDeliveryTermsController : BaseController
 
     private string ResolveStoragePath(string storageReference)
     {
-        return Path.Combine(_storagePath, storageReference);
+        return _storageResolver.ResolveFilePath(PersistentStorageArea.ITEquipment, storageReference);
     }
 
     private static bool IsUniqueConstraintViolation(DbUpdateException ex)

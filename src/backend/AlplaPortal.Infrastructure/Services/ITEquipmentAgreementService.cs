@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
+using AlplaPortal.Application.Interfaces.Storage;
 using AlplaPortal.Domain.Constants;
 using AlplaPortal.Domain.Entities;
 using AlplaPortal.Infrastructure.Data;
@@ -27,21 +28,21 @@ public class ITEquipmentAgreementService
 
     private const string TemplateName = "Novas Politicas de uso de equipamento.docx";
 
-    public ITEquipmentAgreementService(ILogger<ITEquipmentAgreementService> logger, IWebHostEnvironment env, Microsoft.Extensions.Configuration.IConfiguration config)
+    public ITEquipmentAgreementService(
+        ILogger<ITEquipmentAgreementService> logger,
+        IWebHostEnvironment env,
+        Microsoft.Extensions.Configuration.IConfiguration config,
+        IPersistentStoragePathResolver storageResolver)
     {
         _logger = logger;
 
+        // Read-only application template keeps PathResolutionHelper unchanged
         var templatesRes = AlplaPortal.Infrastructure.Helpers.PathResolutionHelper.ResolvePath(
             env, config, "ITEquipment:TemplatesPath", Path.Combine("data", "templates", "it-equipment"));
-        
-        var storageRes = AlplaPortal.Infrastructure.Helpers.PathResolutionHelper.ResolvePath(
-            env, config, "ITEquipment:StoragePath", Path.Combine("data", "attachments", "it-equipment"));
 
         _templateDir = templatesRes.ResolvedPath;
-        _storageDir = storageRes.ResolvedPath;
-
-        if (!Directory.Exists(_storageDir))
-            Directory.CreateDirectory(_storageDir);
+        // Persistent document storage uses deterministic IPersistentStoragePathResolver
+        _storageDir = storageResolver.GetRootPath(PersistentStorageArea.ITEquipment);
     }
 
     /// <summary>

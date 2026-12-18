@@ -1,6 +1,7 @@
 using AlplaPortal.Domain.Entities;
 using AlplaPortal.Domain.Constants;
 using AlplaPortal.Application.Interfaces;
+using AlplaPortal.Application.Interfaces.Storage;
 using AlplaPortal.Infrastructure.Data;
 using AlplaPortal.Infrastructure.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -22,23 +23,22 @@ public class ITEquipmentController : BaseController
     private readonly ITEquipmentPdfService _pdfService;
     private readonly ITAssetCodeGeneratorService _assetCodeGenerator;
     private readonly Microsoft.Extensions.Configuration.IConfiguration _configuration;
+    private readonly IPersistentStoragePathResolver _storageResolver;
     private readonly string _attachmentStoragePath;
     private readonly ILogger<ITEquipmentController> _logger;
 
-    public ITEquipmentController(ApplicationDbContext context, IEmailService emailService, ITEquipmentAgreementService agreementService, ITEquipmentPdfService pdfService, ITAssetCodeGeneratorService assetCodeGenerator, Microsoft.Extensions.Configuration.IConfiguration configuration, IWebHostEnvironment env, ILogger<ITEquipmentController> logger) : base(context)
+    public ITEquipmentController(ApplicationDbContext context, IEmailService emailService, ITEquipmentAgreementService agreementService, ITEquipmentPdfService pdfService, ITAssetCodeGeneratorService assetCodeGenerator, Microsoft.Extensions.Configuration.IConfiguration configuration, IPersistentStoragePathResolver storageResolver, ILogger<ITEquipmentController> logger) : base(context)
     {
         _emailService = emailService;
         _agreementService = agreementService;
         _pdfService = pdfService;
         _assetCodeGenerator = assetCodeGenerator;
         _configuration = configuration;
+        _storageResolver = storageResolver;
         _logger = logger;
 
-        // Resolve attachment storage path
-        var storageRes = AlplaPortal.Infrastructure.Helpers.PathResolutionHelper.ResolvePath(
-            env, configuration, "ITEquipment:StoragePath", Path.Combine("data", "attachments", "it-equipment"));
-        _attachmentStoragePath = storageRes.ResolvedPath;
-        if (!Directory.Exists(_attachmentStoragePath)) Directory.CreateDirectory(_attachmentStoragePath);
+        // Resolve attachment storage path deterministically via IPersistentStoragePathResolver
+        _attachmentStoragePath = _storageResolver.GetRootPath(PersistentStorageArea.ITEquipment);
     }
 
     // ─── Helper: Check IT role ───
@@ -657,11 +657,11 @@ public class ITEquipmentController : BaseController
         {
             var docExtension = Path.GetExtension(purchaseDocument.FileName).ToLowerInvariant();
             docStorageFileName = $"{docFileId}{docExtension}";
-            docFilePath = Path.Combine(_attachmentStoragePath, docStorageFileName);
+            docFilePath = _storageResolver.ResolveFilePath(PersistentStorageArea.ITEquipment, docStorageFileName);
 
             try
             {
-                using (var stream = new FileStream(docFilePath, FileMode.Create))
+                using (var stream = new FileStream(docFilePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     await purchaseDocument.CopyToAsync(stream);
                 }
